@@ -2,10 +2,17 @@
 import pandas as pd
 import openpyxl
 
+<<<<<<< HEAD
 # %%Caminho e arquivo dos dados
 arquivo = "dados/indicadores_trajetoria_educacao_superior_2020_2024.xlsx"
 
 #%%Carregando o arquivo em Excel, sem o cabeçalho
+=======
+#Caminho e arquivo dos dados
+arquivo = "C:/Users/mateu/OneDrive/Desktop/projeto_multivariada/indicadores_trajetoria_es_2020_2024/indicadores_trajetoria_educacao_superior_2020_2024.xlsx"
+
+#Carregando o arquivo em Excel, sem o cabeçalho
+>>>>>>> origin/main
 dados = pd.read_excel(arquivo, header=None) ; dados
 
 # %% Retirando linhas desnecessárias (são imagens apenas para deixar a planilha do excel mais bonita)
