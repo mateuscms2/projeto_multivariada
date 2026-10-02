@@ -2,17 +2,11 @@
 import pandas as pd
 import openpyxl
 
-<<<<<<< HEAD
-# %%Caminho e arquivo dos dados
-arquivo = "dados/indicadores_trajetoria_educacao_superior_2020_2024.xlsx"
+# %% Caminho e arquivo dos dados
+arquivo = "indicadores_trajetoria_es_2020_2024/indicadores_trajetoria_educacao_superior_2020_2024.xlsx"
 
-#%%Carregando o arquivo em Excel, sem o cabeçalho
-=======
-#Caminho e arquivo dos dados
-arquivo = "C:/Users/mateu/OneDrive/Desktop/projeto_multivariada/indicadores_trajetoria_es_2020_2024/indicadores_trajetoria_educacao_superior_2020_2024.xlsx"
+# %% Carregando o arquivo em Excel, sem o cabeçalho
 
-#Carregando o arquivo em Excel, sem o cabeçalho
->>>>>>> origin/main
 dados = pd.read_excel(arquivo, header=None) ; dados
 
 # %% Retirando linhas desnecessárias (são imagens apenas para deixar a planilha do excel mais bonita)
@@ -41,6 +35,15 @@ dados_nutricao = dados_nutricao[
     (dados_nutricao["NU_ANO_REFERENCIA"] == 2024)
 ].copy()
 
+
+# %% Conferindo os cursos que ficaram na base final
+
+print("\nCursos presentes na base final:")
+print(dados_nutricao["NO_CURSO"].value_counts())
+
+print("\nQuantidade de linhas:", dados_nutricao.shape[0])
+print("Quantidade de colunas:", dados_nutricao.shape[1])
+
 #%% Identificando IES que aparecem mais de uma vez
 duplicadas_ies = dados_nutricao[
     dados_nutricao["CO_IES"].duplicated(keep=False)
@@ -62,8 +65,42 @@ print(verificacao_municipios)
 
 # %% Essa parte a gente sempre deixa por último, só para ir salvando
 # e visualizando melhor, caso queira
-novo_arquivo = "dados/dados_tratados.xlsx"
+novo_arquivo = "dados_tratados.xlsx"
 
-dados.to_excel(novo_arquivo, index=False)
+dados_nutricao.to_excel(novo_arquivo, index=False)
+
+# %% Criando identificador da universidade + município + curso
+
+# Ordenando para garantir que T1, T2, ... sejam atribuídos de forma consistente
+dados_nutricao = dados_nutricao.sort_values(
+    ["CO_IES", "CO_MUNICIPIO", "CO_CURSO"]
+).copy()
+
+# Criando a identificação T1, T2, ... para cursos diferentes
+dados_nutricao["T"] = (
+    dados_nutricao
+    .groupby(["CO_IES", "CO_MUNICIPIO"])["CO_CURSO"]
+    .transform(lambda x: pd.factorize(x)[0] + 1)
+)
+
+# Criando o nome da universidade + código do município + T
+dados_nutricao["IES_MUNICIPIO"] = (
+    dados_nutricao["NO_IES"].astype(str)
+    + "-"
+    + dados_nutricao["CO_MUNICIPIO"].astype(str)
+    + "-T"
+    + dados_nutricao["T"].astype(str)
+)
+
+# Visualizando
+dados_nutricao[
+    ["CO_IES", "NO_IES", "CO_MUNICIPIO", "CO_CURSO", "T", "IES_MUNICIPIO"]
+]
+
+# %% Salvando a base atualizada
+
+novo_arquivo = "dados_tratados.xlsx"
+
+dados_nutricao.to_excel(novo_arquivo, index=False)
 
 # %%
