@@ -28,7 +28,10 @@ from sklearn.preprocessing import StandardScaler
 st.set_page_config(page_title="Desempenho das IES", page_icon="🎓", layout="wide")
 
 ARQUIVO_DADOS = "escores_mapa.csv"
-ARQUIVO_GEOJSON = "estados_brasil.geojson"  # geometria embutida (não precisa de geobr)
+ARQUIVO_GEOJSON = "estados_brasil.geojson"
+ARQUIVO_VARIAVEIS = "dados_tratados.xlsx"
+ARQUIVO_COORDENADAS = "municipios_ies.csv"
+PCS = ["PC1", "PC2"]
 
 CATEGORIAS = {
     1: "Pública federal", 2: "Pública estadual", 3: "Pública municipal",
@@ -76,29 +79,43 @@ st.markdown(CSS, unsafe_allow_html=True)
 # =============================================================================
 @st.cache_data(show_spinner="Carregando dados…")
 def carregar_dados(caminho: str) -> tuple[pd.DataFrame, list[str]]:
-    df = pd.read_csv(caminho, encoding="utf-8-sig")
+    pasta = Path(__file__).resolve().parent
+    arquivo = pasta / caminho
+    if not arquivo.exists():
+        raise FileNotFoundError(f"Arquivo não encontrado: {arquivo}")
+    df = pd.read_csv(arquivo, encoding="utf-8-sig")
     df["UF"] = df["UF"].astype(str).str.strip().str.upper()
-    df = df.dropna(subset=["UF", "PC1"]).copy()
+    df = df.dropna(subset=["UF", "PC1", "PC2"]).copy()
+    df["NOME_IES"] = df["IES_MUNICIPIO"].astype(str).str.replace(
+        r"-\d{7}-T\d+$", "", regex=True
+    ).str.strip()
+    df["CO_MUNICIPIO"] = pd.to_numeric(
+        df["IES_MUNICIPIO"].str.extract(r"-(\d{7})-T\d+$")[0], errors="coerce"
+    ).astype("Int64")
 
-    df["NOME_IES"] = (
-        df["IES_MUNICIPIO"].astype(str)
-        .str.replace(r"-\d{7}-T\d+$", "", regex=True).str.strip()
-    )
-    df["CATEGORIA"] = df["TP_CATEGORIA_ADMINISTRATIVA"].map(
-        lambda v: CATEGORIAS.get(v, str(v))
-    )
+    extras_path = pasta / ARQUIVO_VARIAVEIS
+    if extras_path.exists():
+        extras = pd.read_excel(extras_path)
+        extras = extras.drop_duplicates("IES_MUNICIPIO")
+        extras = extras[[c for c in extras.columns if c not in df.columns or c == "IES_MUNICIPIO"]]
+        df = df.merge(extras, on="IES_MUNICIPIO", how="left", suffixes=("", "_DADO"))
+
+    coord_path = pasta / ARQUIVO_COORDENADAS
+    if coord_path.exists():
+        coords = pd.read_csv(coord_path, encoding="utf-8-sig")
+        coords["codigo_ibge"] = pd.to_numeric(coords["codigo_ibge"], errors="coerce").astype("Int64")
+        df = df.merge(coords, left_on="CO_MUNICIPIO", right_on="codigo_ibge", how="left")
+
+    df["CATEGORIA"] = df["TP_CATEGORIA_ADMINISTRATIVA"].map(lambda v: CATEGORIAS.get(v, str(v)))
     df["REGIAO"] = df["UF"].map(REGIOES).fillna("Outras")
-
-    pcs = sorted(
-        [c for c in df.columns if re.fullmatch(r"PC\d+", c)],
-        key=lambda c: int(c[2:]),
-    )
-    return df, pcs
+    return df, PCS.copy()
 
 
 @st.cache_data(show_spinner="Carregando mapa…")
 def carregar_geojson() -> dict:
-    caminho = Path(__file__).parent / ARQUIVO_GEOJSON
+    caminho = Path(__file__).resolve().parent / ARQUIVO_GEOJSON
+    if not caminho.exists():
+        raise FileNotFoundError(f"Arquivo não encontrado: {caminho}")
     return json.loads(caminho.read_text(encoding="utf-8"))
 
 
@@ -184,7 +201,7 @@ def config_colunas(df: pd.DataFrame, pcs: list[str], destaque: str) -> dict:
 # =============================================================================
 # 4. Mapa
 # =============================================================================
-def figura_mapa(ind: pd.DataFrame, geojson: dict, comp: str) -> go.Figure:
+def figura_mapa(ind: pd.DataFrame, geojson: dict, comp: str, instituicoes: pd.DataFrame) -> go.Figure:
     base = pd.DataFrame({"UF": list(REGIOES)}).merge(ind, on="UF", how="left")
     base["n"] = base["n"].fillna(0).astype(int)
     base["instituicoes"] = base["instituicoes"].fillna("sem dados com os filtros atuais")
@@ -218,9 +235,50 @@ def figura_mapa(ind: pd.DataFrame, geojson: dict, comp: str) -> go.Figure:
     fig.add_trace(fundo)
     fig.data = (fig.data[-1], *fig.data[:-1])  # coloca o fundo cinza por baixo
     fig.update_geos(fitbounds="locations", visible=False, bgcolor="rgba(0,0,0,0)")
+    pontos = instituicoes.dropna(subset=["latitude", "longitude"]).copy()
+    if not pontos.empty:
+        # Quando duas ou mais IES compartilham as mesmas coordenadas municipais,
+        # aplica-se um pequeno deslocamento apenas para visualização. As colunas
+        # latitude/longitude originais permanecem intactas na base.
+        pontos["lat_mapa"] = pontos["latitude"].astype(float)
+        pontos["lon_mapa"] = pontos["longitude"].astype(float)
+        grupos_coincidentes = pontos.groupby(["latitude", "longitude"], dropna=False)
+        for _, grupo in grupos_coincidentes:
+            if len(grupo) <= 1:
+                continue
+            n = len(grupo)
+            for i, idx in enumerate(grupo.sort_values("IES_MUNICIPIO").index):
+                angulo = 2 * np.pi * i / n
+                deslocamento = 0.018  # aproximadamente 2 km
+                latitude = float(pontos.at[idx, "latitude"])
+                pontos.at[idx, "lat_mapa"] = latitude + deslocamento * np.sin(angulo)
+                fator_lon = max(np.cos(np.radians(latitude)), 0.2)
+                pontos.at[idx, "lon_mapa"] = float(pontos.at[idx, "longitude"]) + (deslocamento * np.cos(angulo) / fator_lon)
+
+        pontos["ROTULO_MAPA"] = (
+            pontos["NOME_IES"].astype(str) + " — "
+            + pontos["municipio"].astype(str) + "/" + pontos["UF"].astype(str)
+        )
+        custom = pontos[["IES_MUNICIPIO", "PC1", "PC2"]].to_numpy()
+        fig.add_trace(go.Scattergeo(
+            lon=pontos["lon_mapa"], lat=pontos["lat_mapa"],
+            text=pontos["ROTULO_MAPA"], customdata=custom,
+            mode="markers",
+            marker=dict(size=10, color="#F97316", line=dict(color="white", width=1.3), opacity=0.92),
+            selected=dict(marker=dict(size=14, opacity=1, color="#C2410C")),
+            unselected=dict(marker=dict(opacity=0.58)),
+            name="Universidades",
+            hovertemplate=(
+                "<b>%{text}</b><br>"
+                "PC1: %{customdata[1]:.3f}<br>"
+                "PC2: %{customdata[2]:.3f}<br>"
+                "Clique no marcador para abrir o perfil<extra></extra>"
+            ),
+        ))
     fig.update_layout(
         coloraxis_colorbar=dict(title=f"Média {comp}", thickness=12, len=0.6),
-        dragmode=False,
+        clickmode="event+select", dragmode="select",
+        geo=dict(scope="south america", projection_type="mercator"),
     )
     return estilizar(fig, 620).update_layout(margin=dict(l=0, r=0, t=0, b=0))
 
@@ -278,96 +336,165 @@ def pagina_visao_geral(df: pd.DataFrame, ctx: Contexto) -> None:
 
 
 def pagina_mapa(df: pd.DataFrame, ctx: Contexto) -> None:
-    comp, pcs = ctx.comp, ctx.pcs
-    cabecalho("Mapa e instituições",
-              "Clique em um estado (Shift para vários) ou escolha na lista para ver as instituições.")
+    comp = ctx.comp
+    cabecalho(
+        "Mapa e instituições",
+        "Clique em um estado para filtrar suas instituições ou em um marcador para abrir o perfil da universidade.",
+    )
+
     ind = indicadores_uf(df, comp)
-    opcoes = sorted(ind["UF"])
+    instituicoes = df.dropna(subset=["latitude", "longitude"]).copy()
+    ufs_disponiveis = sorted(df["UF"].dropna().unique().tolist())
+    ids_validos = set(df["IES_MUNICIPIO"].astype(str))
 
-    # mantém a seleção manual coerente quando os filtros mudam
-    st.session_state["ufs_foco"] = [u for u in st.session_state.get("ufs_foco", []) if u in opcoes]
+    # Mantém as seleções coerentes com os filtros globais.
+    st.session_state["ufs_foco"] = [
+        uf for uf in st.session_state.get("ufs_foco", []) if uf in ufs_disponiveis
+    ]
+    if st.session_state.get("ies_foco", "") not in ids_validos:
+        st.session_state["ies_foco"] = ""
 
-    col_mapa, col_det = st.columns([1.1, 1], gap="large")
-    with col_mapa:
-        evento = st.plotly_chart(
-            figura_mapa(ind, ctx.geojson, comp), key="mapa_brasil", on_select="rerun",
-            selection_mode="points", width="stretch", config=CFG_PLOT,
+    evento = st.plotly_chart(
+        figura_mapa(ind, ctx.geojson, comp, instituicoes),
+        key="mapa_universidades_estados",
+        on_select="rerun",
+        selection_mode="points",
+        width="stretch",
+        config=CFG_PLOT,
+    )
+    st.caption(
+        "Cada marcador representa uma instituição. Quando várias instituições ficam no mesmo município, "
+        "os pontos recebem um pequeno deslocamento visual para permitir a seleção individual. "
+        "As coordenadas originais da cidade são preservadas na base."
+    )
+
+    estados_clicados = []
+    ies_clicada = None
+    try:
+        pontos = evento["selection"]["points"]
+    except (KeyError, TypeError):
+        pontos = []
+
+    for ponto in pontos:
+        uf = ponto.get("location")
+        if isinstance(uf, str) and uf in ufs_disponiveis:
+            estados_clicados.append(uf)
+
+        custom = ponto.get("customdata")
+        # O Plotly pode devolver customdata como escalar ou como vetor.
+        candidatos = [custom] if isinstance(custom, str) else (
+            list(custom) if isinstance(custom, (list, tuple)) else []
         )
-        try:
-            pontos = evento["selection"]["points"]
-        except (KeyError, TypeError):
-            pontos = []
-        clicados = [p.get("location") for p in pontos if p.get("location") in opcoes]
-        manual = st.multiselect("Estados em foco", opcoes, key="ufs_foco",
-                                help="Use a lista se preferir não clicar no mapa. O clique no mapa tem prioridade.")
-    sel = list(dict.fromkeys(clicados)) or manual
+        for candidato in candidatos:
+            if isinstance(candidato, str) and candidato in ids_validos:
+                ies_clicada = candidato
+                break
 
-    with col_det:
-        if not sel:
-            st.info("Nenhum estado selecionado. Os números abaixo mostram o Brasil.")
-            sub = df.dropna(subset=[comp])
-            rotulo = "Brasil"
+    if ies_clicada:
+        st.session_state["ies_foco"] = ies_clicada
+        uf_ies = df.loc[df["IES_MUNICIPIO"].astype(str) == ies_clicada, "UF"]
+        if not uf_ies.empty:
+            st.session_state["ufs_foco"] = [uf_ies.iloc[0]]
+    elif estados_clicados:
+        st.session_state["ufs_foco"] = list(dict.fromkeys(estados_clicados))
+        st.session_state["ies_foco"] = ""
+
+    estados = st.multiselect(
+        "Estados em foco",
+        ufs_disponiveis,
+        key="ufs_foco",
+        help="Clique nos estados do mapa ou selecione-os nesta lista. Use Shift para selecionar vários no mapa.",
+    )
+
+    sub = df[df["UF"].isin(estados)].copy() if estados else df.copy()
+    sub = sub.dropna(subset=[comp])
+
+    st.divider()
+    rotulo = ", ".join(estados) if estados else "Brasil"
+    c = st.columns(4)
+    with c[0]:
+        kpi("Instituições", f"{len(sub)}", rotulo)
+    with c[1]:
+        kpi("Estados", str(sub["UF"].nunique()))
+    with c[2]:
+        kpi(f"Média de {comp}", fmt(sub[comp].mean()))
+    with c[3]:
+        kpi(f"Mediana de {comp}", fmt(sub[comp].median()))
+
+    # A seleção do marcador no mapa define automaticamente a instituição no seletor.
+    opcoes_ies = sub.sort_values("NOME_IES")["IES_MUNICIPIO"].astype(str).tolist()
+    if st.session_state.get("ies_foco", "") not in opcoes_ies:
+        st.session_state["ies_foco"] = ""
+
+    rotulos_ies = {
+        str(row["IES_MUNICIPIO"]): f"{row['NOME_IES']} ({row['UF']})"
+        for _, row in sub.iterrows()
+    }
+    escolhida = st.selectbox(
+        "Instituição para detalhar",
+        options=[""] + opcoes_ies,
+        format_func=lambda valor: "Selecione uma instituição" if valor == "" else rotulos_ies.get(valor, valor),
+        key="ies_foco",
+    )
+
+    aba_ies, aba_box, aba_perfil = st.tabs(["Instituições", "Boxplot", "Perfil da instituição"])
+
+    with aba_ies:
+        colunas = [c for c in ["NOME_IES", "municipio", "UF", "CATEGORIA", *ctx.pcs] if c in sub.columns]
+        tabela = sub[colunas].sort_values(["UF", "NOME_IES"])
+        st.caption(f"{len(tabela)} instituições no recorte: {rotulo}.")
+        st.dataframe(tabela, hide_index=True, width="stretch", height=420,
+                     column_config=config_colunas(tabela, ctx.pcs, comp))
+
+    with aba_box:
+        modo = st.radio(
+            "Componente para comparar",
+            ["Somente componente selecionado", "PC1 e PC2"],
+            horizontal=True,
+            key="modo_box_mapa",
+        )
+        if modo == "Somente componente selecionado":
+            fig = px.box(sub, x="UF", y=comp, color="UF", points="all", hover_name="NOME_IES",
+                         color_discrete_sequence=PALETA)
+            fig.add_hline(y=0, line_dash="dot", line_color="#CBD5E1")
+            fig.update_layout(showlegend=False, xaxis_title="Estado", yaxis_title=comp)
         else:
-            sub = df[df["UF"].isin(sel)].dropna(subset=[comp])
-            rotulo = ", ".join(sel)
-        k = st.columns(3)
-        with k[0]: kpi("Instituições", str(len(sub)), rotulo[:28])
-        with k[1]: kpi(f"Média de {comp}", fmt(sub[comp].mean()))
-        with k[2]: kpi(f"Mediana de {comp}", fmt(sub[comp].median()))
-        if not sel:
-            return
+            longo = sub.melt(
+                id_vars=["NOME_IES", "UF"], value_vars=[pc for pc in ["PC1", "PC2"] if pc in sub.columns],
+                var_name="Componente", value_name="Escore",
+            ).dropna()
+            fig = px.box(longo, x="Componente", y="Escore", color="UF", points="all",
+                         hover_name="NOME_IES", color_discrete_sequence=PALETA)
+            fig.add_hline(y=0, line_dash="dot", line_color="#CBD5E1")
+        mostrar(estilizar(fig, 440), "box_mapa_estados")
 
-        aba_ies, aba_box, aba_perfil = st.tabs(["Instituições", "Boxplot", "Perfil da instituição"])
+    with aba_perfil:
+        if not escolhida:
+            st.info("Clique em um marcador no mapa ou escolha uma instituição no seletor acima para abrir o perfil.")
+        else:
+            linha = sub.loc[sub["IES_MUNICIPIO"].astype(str) == escolhida].iloc[0]
+            st.subheader(str(linha["NOME_IES"]))
+            municipio = linha.get("municipio", "Município não identificado")
+            st.caption(f"{municipio} / {linha['UF']} · {linha['CATEGORIA']}")
+            a, b = st.columns(2)
+            with a:
+                kpi("PC1", fmt(linha.get("PC1", np.nan)))
+            with b:
+                kpi("PC2", fmt(linha.get("PC2", np.nan)))
 
-        with aba_ies:
-            tabela = sub.sort_values(comp, ascending=False)[["NOME_IES", "UF", "CATEGORIA", *pcs]]
-            st.dataframe(tabela, hide_index=True, width="stretch", height=480,
-                         column_config=config_colunas(tabela, pcs, comp))
-
-        with aba_box:
-            modo = st.radio("Mostrar", [f"Somente {comp}", "Todos os componentes"],
-                            horizontal=True, key="modo_box")
-            if modo.startswith("Somente"):
-                fig = go.Figure()
-                fig.add_trace(go.Box(y=df[comp].dropna(), name="Brasil", boxpoints=False,
-                                     marker_color=COR_NEUTRA))
-                for i, uf in enumerate(sel):
-                    s = sub[sub["UF"] == uf]
-                    fig.add_trace(go.Box(
-                        y=s[comp], name=uf, boxpoints="all", jitter=0.5, pointpos=0,
-                        text=s["NOME_IES"], marker_color=PALETA[i % len(PALETA)],
-                        hovertemplate="%{text}<br>" + comp + ": %{y:.3f}<extra>" + uf + "</extra>",
-                    ))
-                fig.add_hline(y=0, line_dash="dot", line_color="#CBD5E1")
-                fig.update_layout(yaxis_title=comp, showlegend=False)
-            else:
-                longo = sub.melt(id_vars=["NOME_IES", "UF"], value_vars=pcs,
-                                 var_name="Componente", value_name="Valor").dropna()
-                fig = px.box(longo, x="Componente", y="Valor", color="UF", points="all",
-                             hover_name="NOME_IES", color_discrete_sequence=PALETA)
-                fig.add_hline(y=0, line_dash="dot", line_color="#CBD5E1")
-            mostrar(estilizar(fig, 480), "box_mapa")
-
-        with aba_perfil:
-            ies = sub.sort_values("NOME_IES")
-            idx = st.selectbox(
-                "Instituição", ies.index,
-                format_func=lambda i: f"{ies.at[i, 'NOME_IES']} ({ies.at[i, 'UF']})",
-            )
-            linha = df.loc[idx]
-            ufs_linha = df[df["UF"] == linha["UF"]]
-            fig = go.Figure()
-            for nome, serie, cor, preenche in (
-                ("Brasil", df[pcs].mean(), COR_NEUTRA, None),
-                (f"Média de {linha['UF']}", ufs_linha[pcs].mean(), PALETA[1], None),
-                ("Instituição", linha[pcs].astype(float), PALETA[0], "toself"),
-            ):
-                fig.add_trace(go.Scatterpolar(
-                    r=[*serie.values, serie.values[0]], theta=[*pcs, pcs[0]],
-                    name=nome, line=dict(color=cor), fill=preenche, opacity=0.9,
-                ))
-            mostrar(estilizar(fig, 420), "radar_ies")
-            st.caption(f"{linha['CATEGORIA']} · {linha['REGIAO']}")
+            # Mostra as variáveis adicionais do arquivo Excel, sem repetir identificadores técnicos.
+            ocultar = {
+                "PC3", "PC4", "PC5", "latitude", "longitude", "codigo_ibge",
+                "CO_MUNICIPIO", "IES_MUNICIPIO", "NOME_IES", "UF", "REGIAO",
+                "CATEGORIA", "PC1", "PC2", "CO_IES", "CO_UF",
+            }
+            campos = [
+                coluna for coluna in linha.index
+                if coluna not in ocultar and not coluna.endswith("_DADO")
+                and pd.notna(linha[coluna])
+            ]
+            perfil = pd.DataFrame({"Variável": campos, "Valor": [linha[c] for c in campos]})
+            st.dataframe(perfil, hide_index=True, width="stretch")
 
 
 def pagina_distribuicoes(df: pd.DataFrame, ctx: Contexto) -> None:
@@ -543,8 +670,10 @@ def pagina_dados(df: pd.DataFrame, ctx: Contexto) -> None:
     cabecalho("Dados", "Tabela completa com os filtros globais aplicados.")
     busca = st.text_input("Buscar instituição", placeholder="Digite parte do nome")
     d = df[df["NOME_IES"].str.contains(busca, case=False, na=False, regex=False)] if busca else df
-    tabela = d[["NOME_IES", "UF", "REGIAO", "CATEGORIA", *ctx.pcs]].sort_values(ctx.comp, ascending=False)
-    st.caption(f"{len(tabela)} instituições")
+    excluir = {"PC3", "PC4", "PC5", "latitude", "longitude", "codigo_ibge"}
+    colunas = [c for c in d.columns if c not in excluir and not c.endswith("_DADO")]
+    tabela = d[colunas].sort_values(ctx.comp, ascending=False)
+    st.caption(f"{len(tabela)} instituições · variáveis originais incorporadas à tabela")
     st.dataframe(tabela, hide_index=True, width="stretch", height=560,
                  column_config=config_colunas(tabela, ctx.pcs, ctx.comp))
     st.download_button("Baixar tabela (CSV)", tabela.to_csv(index=False).encode("utf-8-sig"),
@@ -585,7 +714,7 @@ def main() -> None:
         pagina = st.radio("Navegação", list(PAGINAS), label_visibility="collapsed")
         st.divider()
         st.markdown("**Filtros globais**")
-        comp = st.selectbox("Componente principal", pcs)
+        comp = st.selectbox("Componente principal", ["PC1", "PC2"])
         regioes = st.multiselect("Região", sorted(df_all["REGIAO"].unique()),
                                  default=sorted(df_all["REGIAO"].unique()))
         cats = st.multiselect("Categoria administrativa", sorted(df_all["CATEGORIA"].unique()),
