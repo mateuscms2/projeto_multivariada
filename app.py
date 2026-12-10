@@ -31,6 +31,8 @@ ARQUIVO_DADOS = "escores_mapa.csv"
 ARQUIVO_GEOJSON = "estados_brasil.geojson"
 ARQUIVO_VARIAVEIS = "dados_tratados.xlsx"
 ARQUIVO_COORDENADAS = "municipios_ies.csv"
+ARQUIVO_BOXPLOT = "dados_boxplot.csv"
+VARIAVEIS_BOX = ["TAP", "TCA", "TDA", "TCAN", "TADA"]
 PCS = ["PC1", "PC2"]
 
 CATEGORIAS = {
@@ -117,6 +119,16 @@ def carregar_geojson() -> dict:
     if not caminho.exists():
         raise FileNotFoundError(f"Arquivo não encontrado: {caminho}")
     return json.loads(caminho.read_text(encoding="utf-8"))
+
+
+@st.cache_data(show_spinner="Carregando variáveis…")
+def carregar_boxplot() -> pd.DataFrame:
+    caminho = Path(__file__).resolve().parent / ARQUIVO_BOXPLOT
+    if not caminho.exists():
+        raise FileNotFoundError(f"Arquivo não encontrado: {caminho}")
+    box = pd.read_csv(caminho, encoding="utf-8-sig")
+    box["IES_MUNICIPIO"] = box["IES_MUNICIPIO"].astype(str).str.strip()
+    return box.drop_duplicates("IES_MUNICIPIO")
 
 
 @dataclass
@@ -540,6 +552,121 @@ def pagina_distribuicoes(df: pd.DataFrame, ctx: Contexto) -> None:
         mostrar(estilizar(fig, 760), "dist_heat")
 
 
+def destacar_instituicao(fig: go.Figure, d: pd.DataFrame, x: str, y: str,
+                         escolhidas: list[str], agrupar: str | None = None) -> int:
+    """Sobrepõe um marcador grande nas instituições escolhidas na busca."""
+    if not escolhidas:
+        return 0
+    achadas = d[d["NOME_IES"].isin(escolhidas)]
+    if achadas.empty:
+        return 0
+    base_tracos = list(fig.data)
+    blocos = achadas.groupby(agrupar) if agrupar else [(None, achadas)]
+    for chave, g in blocos:
+        # Reaproveita o grupo de posição do boxplot correspondente, para o destaque cair sobre ele.
+        ref = next((t for t in base_tracos if agrupar is None or t.name == str(chave)), None)
+        fig.add_trace(go.Box(
+            x=g[x], y=g[y], text=g["NOME_IES"] + " (" + g["UF"] + ")",
+            boxpoints="all", jitter=0, pointpos=-1.8,
+            fillcolor="rgba(0,0,0,0)", line=dict(color="rgba(0,0,0,0)"),
+            marker=dict(size=15, color="#FACC15", line=dict(color="#1B2A41", width=2)),
+            offsetgroup=ref.offsetgroup if ref else None,
+            alignmentgroup=ref.alignmentgroup if ref else None,
+            showlegend=False, name="Destaque",
+            hovertemplate="<b>%{text}</b><br>%{y:.2f}<extra></extra>",
+        ))
+    return len(achadas)
+
+
+def pagina_boxplots(df: pd.DataFrame, ctx: Contexto) -> None:
+    cabecalho("Boxplots das variáveis",
+              "Distribuição de " + ", ".join(VARIAVEIS_BOX) + " entre as instituições, com os filtros atuais.")
+    try:
+        box = carregar_boxplot()
+    except FileNotFoundError:
+        st.error(f"Arquivo '{ARQUIVO_BOXPLOT}' não encontrado. Coloque-o na mesma pasta do app.py.")
+        return
+
+    variaveis = [v for v in VARIAVEIS_BOX if v in box.columns]
+    # O cruzamento com a base filtrada faz os filtros globais valerem também aqui.
+    chaves = df[["IES_MUNICIPIO", "NOME_IES", "UF", "REGIAO", "CATEGORIA"]].copy()
+    chaves["IES_MUNICIPIO"] = chaves["IES_MUNICIPIO"].astype(str).str.strip()
+    base = chaves.merge(box[["IES_MUNICIPIO", *variaveis]], on="IES_MUNICIPIO", how="inner")
+    if base.empty:
+        st.warning("Nenhuma instituição com dados dessas variáveis nos filtros atuais.")
+        return
+
+    c = st.columns(3)
+    with c[0]: kpi("Instituições", f"{len(base):,}".replace(",", "."))
+    with c[1]: kpi("Estados", str(base["UF"].nunique()))
+    with c[2]: kpi("Variáveis", str(len(variaveis)), ", ".join(variaveis))
+
+    opcoes_busca = sorted(base["NOME_IES"].dropna().unique().tolist())
+    # Mantém a seleção coerente com os filtros globais.
+    st.session_state["bx_busca"] = [n for n in st.session_state.get("bx_busca", []) if n in opcoes_busca]
+    busca = st.multiselect(
+        "Buscar instituição", opcoes_busca, key="bx_busca",
+        placeholder="Comece a digitar o nome e escolha na lista",
+        help="As sugestões aparecem conforme você digita. As escolhidas são destacadas nos boxplots.",
+    )
+    if busca:
+        n_reg = int(base["NOME_IES"].isin(busca).sum())
+        st.caption(f"{len(busca)} instituição(ões) destacada(s) em amarelo ({n_reg} registro(s)).")
+
+    aba1, aba2, aba3 = st.tabs(["Todas as variáveis", "Variável por grupo", "Resumo estatístico"])
+
+    with aba1:
+        cor = st.radio("Colorir por", ["Nenhum", "CATEGORIA", "REGIAO"], horizontal=True,
+                       format_func=lambda x: {"Nenhum": "Nenhum", "CATEGORIA": "Categoria", "REGIAO": "Região"}[x],
+                       key="bx_cor")
+        longo = base.melt(
+            id_vars=["NOME_IES", "UF", "REGIAO", "CATEGORIA"], value_vars=variaveis,
+            var_name="Variável", value_name="Valor",
+        ).dropna(subset=["Valor"])
+        fig = px.box(longo, x="Variável", y="Valor", color=None if cor == "Nenhum" else cor,
+                     category_orders={"Variável": variaveis}, points="all", hover_name="NOME_IES",
+                     hover_data={"UF": True, "CATEGORIA": True, "Variável": False},
+                     color_discrete_sequence=PALETA)
+        fig.update_traces(jitter=0.4, pointpos=-1.8, marker=dict(size=6, opacity=0.75))
+        destacar_instituicao(fig, longo, "Variável", "Valor", busca, None if cor == "Nenhum" else cor)
+        fig.update_layout(xaxis_title=None)
+        mostrar(estilizar(fig, 520), "bx_todas")
+        st.caption("Cada ponto é uma instituição: passe o cursor para ver qual é.")
+
+    with aba2:
+        c1, c2 = st.columns(2)
+        var = c1.selectbox("Variável", variaveis, key="bx_var")
+        grupo = c2.selectbox("Agrupar por", ["UF", "CATEGORIA", "REGIAO"],
+                             format_func=lambda x: {"UF": "Estado", "CATEGORIA": "Categoria administrativa",
+                                                    "REGIAO": "Região"}[x],
+                             key="bx_grupo")
+        d = base.dropna(subset=[var])
+        ordem = d.groupby(grupo)[var].median().sort_values(ascending=False).index.tolist()
+        fig = px.box(d, x=grupo, y=var, color=grupo, category_orders={grupo: ordem},
+                     points="all", hover_name="NOME_IES",
+                     hover_data={"UF": True, "CATEGORIA": True, grupo: False},
+                     color_discrete_sequence=PALETA)
+        fig.update_traces(jitter=0.4, pointpos=-1.8, marker=dict(size=6, opacity=0.75))
+        destacar_instituicao(fig, d, grupo, var, busca, grupo)
+        fig.update_layout(showlegend=False, xaxis_title=None)
+        mostrar(estilizar(fig, 480), "bx_grupo_fig")
+        st.caption("Cada ponto é uma instituição; grupos ordenados pela mediana, do maior para o menor.")
+
+    with aba3:
+        resumo = base[variaveis].describe().T.rename(columns={
+            "count": "n", "mean": "Média", "std": "Desvio-padrão", "min": "Mínimo",
+            "25%": "Q1", "50%": "Mediana", "75%": "Q3", "max": "Máximo",
+        })
+        resumo.index.name = "Variável"
+        resumo = resumo.reset_index()
+        st.dataframe(resumo, hide_index=True, width="stretch",
+                     column_config={col: st.column_config.NumberColumn(col, format="%.2f")
+                                    for col in resumo.columns if col not in ("Variável", "n")})
+        saida = base[["NOME_IES", "UF", "CATEGORIA", *variaveis]]
+        st.download_button("Baixar variáveis (CSV)", saida.to_csv(index=False).encode("utf-8-sig"),
+                           "ies_boxplot.csv", "text/csv")
+
+
 # ----------------------------- Agrupamentos ----------------------------------
 @st.cache_data(show_spinner="Agrupando…")
 def agrupar(X: pd.DataFrame, metodo: str, k: int, padronizar: bool):
@@ -687,6 +814,7 @@ PAGINAS = {
     "Visão geral": pagina_visao_geral,
     "Mapa e instituições": pagina_mapa,
     "Distribuições": pagina_distribuicoes,
+    "Boxplots": pagina_boxplots,
     "Agrupamentos": pagina_agrupamentos,
     "Dados": pagina_dados,
 }
