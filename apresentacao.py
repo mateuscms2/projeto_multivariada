@@ -163,10 +163,119 @@ st.plotly_chart(
 
 st.subheader("Indicadores por unidade federativa")
 
+st.subheader(f"Escores do {componente} por unidade federativa")
+
+st.caption(
+    f"O escore é a pontuação de cada IES no {componente}, obtida pela "
+    "Análise de Componentes Principais a partir das variáveis padronizadas "
+    "(TAP, TCA, TDA, TCAN e TADA). Valores acima de 0 estão acima da média "
+    "geral e abaixo de 0, abaixo dela. A tabela mostra a média e a mediana "
+    "dos escores das IES de cada UF na categoria selecionada."
+)
+
 st.dataframe(
     indicadores[
         ["UF", "quantidade_IES", "media", "mediana"]
     ].sort_values("media", ascending=False),
     use_container_width=True,
     hide_index=True
+)
+
+# -----------------------------------------
+# 9. Boxplots das variáveis analisadas
+# -----------------------------------------
+
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+variaveis_box = ["TAP", "TCA", "TDA", "TCAN", "TADA"]
+
+@st.cache_data
+def carregar_boxplot():
+    # Arquivo gerado no notebook analise_multivariada.ipynb
+    return pd.read_csv("dados_boxplot.csv", encoding="utf-8-sig")
+
+dados_box = dados.copy()
+
+# Se o escores_mapa.csv não tiver as variáveis, busca no dados_boxplot.csv
+if not all(v in dados_box.columns for v in variaveis_box):
+    dados_box = dados_box.merge(
+        carregar_boxplot(),
+        on="IES_MUNICIPIO",
+        how="left"
+    )
+
+for v in variaveis_box:
+    dados_box[v] = pd.to_numeric(dados_box[v], errors="coerce")
+
+st.subheader("Boxplots das variáveis analisadas")
+
+ies_opcoes = sorted(dados_box["NOME_IES"].dropna().unique())
+
+ies_busca = st.selectbox(
+    "Pesquisar instituição de ensino (digite para filtrar)",
+    options=ies_opcoes,
+    index=None,
+    placeholder="Digite o nome da instituição"
+)
+
+fig_box = make_subplots(
+    rows=1,
+    cols=len(variaveis_box),
+    subplot_titles=variaveis_box
+)
+
+for i, v in enumerate(variaveis_box, start=1):
+    d = dados_box.dropna(subset=[v])
+
+    # Boxplot com todos os pontos (cada ponto = uma IES)
+    fig_box.add_trace(
+        go.Box(
+            x=[v] * len(d),
+            y=d[v],
+            name=v,
+            boxpoints="all",
+            jitter=0.5,
+            pointpos=0,
+            marker=dict(color="rgba(70,110,160,0.55)", size=5),
+            line=dict(color="#3b5b82"),
+            text=d["IES_MUNICIPIO"],
+            hovertemplate="%{text}<br>" + v + ": %{y:.2f}<extra></extra>",
+            showlegend=False
+        ),
+        row=1,
+        col=i
+    )
+
+    # Ponto destacado da instituição pesquisada
+    if ies_busca:
+        sel = d[d["NOME_IES"] == ies_busca]
+
+        fig_box.add_trace(
+            go.Scatter(
+                x=[v] * len(sel),
+                y=sel[v],
+                mode="markers",
+                marker=dict(
+                    color="red",
+                    size=14,
+                    symbol="star",
+                    line=dict(color="black", width=1.5)
+                ),
+                text=sel["IES_MUNICIPIO"],
+                hovertemplate="<b>%{text}</b><br>" + v + ": %{y:.2f}<extra></extra>",
+                showlegend=False
+            ),
+            row=1,
+            col=i
+        )
+
+fig_box.update_layout(
+    height=500,
+    title="Distribuição das variáveis por instituição"
+)
+
+st.plotly_chart(
+    fig_box,
+    use_container_width=True
 )
