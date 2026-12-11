@@ -718,8 +718,9 @@ def agrupar(
         D = pdist(Z, metric="euclidean")
 
         arvore = linkage(
-            D,
-            method=metodos[metodo]
+            Z,
+            method=metodos[metodo],
+            metric= 'euclidean'
         )
 
         rot = cut_tree(
