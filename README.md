@@ -320,6 +320,11 @@ Com o ambiente ativado e **dentro da pasta do projeto**:
 ```bash
 streamlit run app.py
 ```
+ou
+
+```bash
+python -m streamlit run app.py
+```
 
 O Streamlit abre o painel no navegador; caso contrário, acesse http://localhost:8501. Para encerrar, `Ctrl+C` no terminal.
 
