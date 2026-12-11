@@ -21,6 +21,11 @@ import streamlit as st
 from sklearn.cluster import AgglomerativeClustering, KMeans
 from sklearn.metrics import silhouette_score
 from sklearn.preprocessing import StandardScaler
+from scipy.cluster.hierarchy import linkage, cut_tree, dendrogram, cophenet
+from scipy.spatial.distance import pdist
+import matplotlib.pyplot as plt
+import import_ipynb
+import seaborn as sns
 
 # =============================================================================
 # 1. Configuração geral
@@ -668,129 +673,891 @@ def pagina_boxplots(df: pd.DataFrame, ctx: Contexto) -> None:
 
 
 # ----------------------------- Agrupamentos ----------------------------------
+from analise_multivariada import X, escores
+X= X.apply(pd.to_numeric, errors="coerce")
+X1= X[['TAP', 'TCA', 'TDA', 'TCAN', 'TADA']]
+PCs= escores[['PC1', 'PC2']]
+df_agrupado= df_agrupamento = pd.concat([X1, PCs], axis=1)
+
+
 @st.cache_data(show_spinner="Agrupando…")
-def agrupar(X: pd.DataFrame, metodo: str, k: int, padronizar: bool):
-    Z = StandardScaler().fit_transform(X) if padronizar else X.to_numpy()
-    modelo = (KMeans(n_clusters=k, n_init=10, random_state=42) if metodo == "K-Means"
-              else AgglomerativeClustering(n_clusters=k, linkage="ward"))
-    rot = modelo.fit_predict(Z)
-    sil = silhouette_score(Z, rot, sample_size=min(len(Z), 3000), random_state=0)
-    return rot, float(sil)
+def agrupar(
+    X: pd.DataFrame,
+    metodo: str,
+    k: int,
+    padronizar: bool
+):
+
+    Z = (
+        StandardScaler().fit_transform(X)
+        if padronizar
+        else X.to_numpy(dtype=float)
+    )
+
+    if metodo == "K-Means":
+
+        modelo = KMeans(
+            n_clusters=k,
+            n_init=10,
+            random_state=42
+        )
+
+        rot = modelo.fit_predict(Z)
+        arvore = None
+        coph = np.nan
+
+    else:
+
+        metodos = {
+            "Single": "single",
+            "Complete": "complete",
+            "Average": "average",
+            "Ward": "ward"
+        }
+
+        D = pdist(Z, metric="euclidean")
+
+        arvore = linkage(
+            D,
+            method=metodos[metodo]
+        )
+
+        rot = cut_tree(
+            arvore,
+            n_clusters=k
+        ).flatten()
+
+        coph, _ = cophenet(arvore, D)
+
+    sil = silhouette_score(
+        Z,
+        rot,
+        sample_size=min(len(Z), 3000),
+        random_state=0
+    )
+
+    return rot, float(sil), arvore, float(coph)
+
 
 
 @st.cache_data(show_spinner="Calculando diagnóstico…")
-def diagnostico_k(X: pd.DataFrame, padronizar: bool, kmax: int = 10) -> pd.DataFrame:
-    Z = StandardScaler().fit_transform(X) if padronizar else X.to_numpy()
+def diagnostico_k(
+    X: pd.DataFrame,
+    padronizar: bool,
+    kmax: int = 10
+) -> pd.DataFrame:
+
+    Z = (
+        StandardScaler().fit_transform(X)
+        if padronizar
+        else X.to_numpy(dtype=float)
+    )
+
+    metodos = [
+        "K-Means",
+        "Single",
+        "Complete",
+        "Average",
+        "Ward"
+    ]
+
+    D = pdist(Z, metric="euclidean")
+
+    arvores = {
+        metodo: linkage(D, method=metodo.lower())
+        for metodo in ["Single", "Complete", "Average", "Ward"]
+    }
+
     linhas = []
-    for k in range(2, min(kmax, len(Z) - 1) + 1):
-        km = KMeans(n_clusters=k, n_init=10, random_state=42).fit(Z)
-        sil = silhouette_score(Z, km.labels_, sample_size=min(len(Z), 3000), random_state=0)
-        linhas.append({"k": k, "Inércia": km.inertia_, "Silhueta": sil})
+
+    limite = min(kmax, len(Z) - 1)
+
+    for metodo in metodos:
+
+        for k in range(2, limite + 1):
+
+            if metodo == "K-Means":
+
+                modelo = KMeans(
+                    n_clusters=k,
+                    n_init=10,
+                    random_state=42
+                )
+
+                rot = modelo.fit_predict(Z)
+                inercia = modelo.inertia_
+
+            else:
+
+                rot = cut_tree(
+                    arvores[metodo],
+                    n_clusters=k
+                ).flatten()
+
+                inercia = np.nan
+
+            sil = silhouette_score(
+                Z,
+                rot,
+                sample_size=min(len(Z), 3000),
+                random_state=0
+            )
+
+            linhas.append({
+                "Método": metodo,
+                "k": k,
+                "Inércia": inercia,
+                "Silhueta": sil
+            })
+
     return pd.DataFrame(linhas)
 
 
-def pagina_agrupamentos(df: pd.DataFrame, ctx: Contexto) -> None:
-    pcs = ctx.pcs
-    cabecalho("Análise de agrupamentos",
-              "Agrupe instituições com perfis parecidos a partir dos componentes principais.")
 
-    c = st.columns([1, 1, 2, 1])
-    metodo = c[0].selectbox("Método", ["K-Means", "Hierárquico (Ward)"])
-    k = c[1].slider("Número de grupos", 2, 10, 4)
-    feats = c[2].multiselect("Variáveis", pcs, default=pcs)
-    padronizar = c[3].toggle("Padronizar", value=False,
-                             help="Os componentes principais já têm escala comparável; padronizar dá o mesmo peso a todos.")
+
+
+def plotar_dendrograma(arvore, metodo, altura=600):
+
+    fig, ax = plt.subplots(figsize=(14, 7))
+
+    dendrogram(
+        arvore,
+        truncate_mode="lastp",
+        p=60,
+        show_leaf_counts=True,
+        no_labels=True,
+        ax=ax
+    )
+
+    ax.set_title(f"Dendrograma — {metodo}")
+    ax.set_xlabel("Instituições / agrupamentos")
+    ax.set_ylabel("Distância de agrupamento")
+
+    fig.tight_layout()
+
+    return fig
+
+
+
+
+
+
+
+
+
+
+def plotar_heatmap(base, feats, tipo):
+
+    dados = base[feats].astype(float).copy()
+
+    if tipo == "Padronizado":
+
+        matriz = StandardScaler().fit_transform(dados)
+
+        titulo = "Heatmap — valores padronizados (Z-score)"
+        legenda = "Z-score"
+        escala = "Magma"
+
+    else:
+
+        matriz = dados.to_numpy()
+
+        titulo = "Heatmap — valores originais"
+        legenda = "Valor observado"
+        escala = "Magma"
+
+    heat = pd.DataFrame(
+        matriz,
+        columns=feats,
+        index=base.index
+    )
+
+    # Ordenação por grupo
+    ordem = base.sort_values(
+        ["GRUPO", feats[0]]
+    ).index
+
+    heat = heat.loc[ordem]
+
+    nomes = base.loc[ordem, "NOME_IES"].astype(str).tolist()
+    grupos = base.loc[ordem, "GRUPO"].tolist()
+
+    # Informações para o hover de cada célula
+    customdata = np.empty(
+        (len(nomes), len(feats), 2),
+        dtype=object
+    )
+
+    customdata[:, :, 0] = np.repeat(
+        np.array(nomes)[:, None],
+        len(feats),
+        axis=1
+    )
+
+    customdata[:, :, 1] = np.repeat(
+        np.array(grupos)[:, None],
+        len(feats),
+        axis=1
+    )
+
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=heat.values,
+            x=feats,
+            y=nomes,
+            colorscale=escala,
+            colorbar=dict(title=legenda),
+            customdata=customdata,
+            hovertemplate=(
+                "Instituição: %{customdata[0]}<br>"
+                "Variável: %{x}<br>"
+                + legenda + ": %{z:.4f}<br>"
+                "Grupo: %{customdata[1]}"
+                "<extra></extra>"
+            )
+        )
+    )
+
+    fig.update_layout(
+        title=titulo,
+        xaxis_title="Variáveis",
+        yaxis_title="Instituições",
+        height=max(500, min(len(base) * 8, 1200))
+    )
+
+    fig.update_yaxes(
+        showticklabels=False,
+        autorange="reversed"
+    )
+
+    return fig
+
+
+
+
+
+
+
+
+def pagina_agrupamentos(df_agrupado, ctx: Contexto) -> None:
+
+    pcs = [v for v in ctx.pcs if v in df_agrupado.columns]
+
+    variaveis_originais = [
+        "TAP",
+        "TCA",
+        "TDA",
+        "TCAN",
+        "TADA"
+    ]
+
+    variaveis_originais = [
+        v for v in variaveis_originais if v in df_agrupado.columns
+    ]
+
+    cabecalho(
+        "Análise de agrupamentos",
+        "Agrupe instituições com perfis parecidos a partir dos componentes principais ou das variáveis originais."
+    )
+
+    # --------------------------------------------------
+    # 1. SELEÇÃO DA BASE
+    # --------------------------------------------------
+
+    fonte = st.radio(
+        "Base utilizada no agrupamento",
+        ["Componentes principais", "Variáveis originais"],
+        horizontal=True
+    )
+
+    if fonte == "Componentes principais":
+
+        disponiveis = pcs
+        padrao_padronizar = False
+
+    else:
+
+        disponiveis = variaveis_originais
+        padrao_padronizar = True
+
+    if len(disponiveis) < 2:
+
+        st.warning(
+            "Não foram encontradas pelo menos duas variáveis disponíveis para esta seleção."
+        )
+        return
+
+    # --------------------------------------------------
+    # 2. CONTROLES
+    # --------------------------------------------------
+
+    c = st.columns([1.2, 1, 1.7, 1])
+
+    metodo = c[0].selectbox(
+        "Método",
+        ["K-Means", "Single", "Complete", "Average", "Ward"]
+    )
+
+    k = c[1].slider(
+        "Número de grupos",
+        2, 10, 4
+    )
+
+    feats = c[2].multiselect(
+        "Variáveis",
+        disponiveis,
+        default=disponiveis
+    )
+
+    padronizar = c[3].toggle(
+        "Padronizar",
+        value=padrao_padronizar,
+        help="Padroniza as variáveis antes do agrupamento."
+    )
+
     if len(feats) < 2:
+
         st.warning("Selecione pelo menos duas variáveis.")
         return
 
-    base = df.dropna(subset=feats).copy()
+    # --------------------------------------------------
+    # 3. PREPARAÇÃO DOS DADOS
+    # --------------------------------------------------
+
+    base = df_agrupado.copy()
+
+    # Converte as variáveis selecionadas para formato numérico
+    for v in feats:
+
+        base[v] = pd.to_numeric(
+            base[v],
+            errors="coerce"
+        )
+
+    base = base.dropna(subset=feats).copy()
+
+    # Remove valores infinitos
+    base = base[
+        np.isfinite(base[feats]).all(axis=1)
+    ].copy()
+
     if len(base) <= k + 1:
-        st.warning("Há poucas instituições para esse número de grupos. Reduza k ou afrouxe os filtros.")
+
+        st.warning(
+            "Há poucas instituições para esse número de grupos. Reduza k ou afrouxe os filtros."
+        )
         return
 
-    rot, sil = agrupar(base[feats], metodo, k, padronizar)
-    ordem = pd.Series(rot).value_counts().index.tolist()  # grupo 1 = maior
-    nomes = {antigo: f"Grupo {i + 1}" for i, antigo in enumerate(ordem)}
-    base["GRUPO"] = pd.Series(rot, index=base.index).map(nomes)
-    grupos = sorted(base["GRUPO"].unique(), key=lambda g: int(g.split()[1]))
-    cores = {g: PALETA[i % len(PALETA)] for i, g in enumerate(grupos)}
+    if any(base[v].nunique() < 2 for v in feats):
+
+        st.warning(
+            "Uma ou mais variáveis selecionadas possuem valores constantes. Retire-as do agrupamento."
+        )
+        return
+
+    # --------------------------------------------------
+    # 4. AGRUPAMENTO
+    # --------------------------------------------------
+
+    rot, sil, arvore, coph = agrupar(
+        base[feats],
+        metodo,
+        k,
+        padronizar
+    )
+
+    # Ordena os grupos por tamanho
+    ordem = pd.Series(rot).value_counts().index.tolist()
+
+    nomes = {
+        antigo: f"Grupo {i + 1}"
+        for i, antigo in enumerate(ordem)
+    }
+
+    base["GRUPO"] = pd.Series(
+        rot,
+        index=base.index
+    ).map(nomes)
+
+    grupos = [
+        f"Grupo {i + 1}"
+        for i in range(len(ordem))
+    ]
+
+    cores = {
+        g: PALETA[i % len(PALETA)]
+        for i, g in enumerate(grupos)
+    }
+
     orden = {"GRUPO": grupos}
 
-    m = st.columns(3)
-    with m[0]: kpi("Instituições agrupadas", str(len(base)))
-    with m[1]: kpi("Silhueta média", fmt(sil, 2), "perto de 1 = grupos bem separados")
-    with m[2]: kpi("Maior grupo", f"{base['GRUPO'].value_counts().iloc[0]}", base["GRUPO"].value_counts().index[0])
+    # --------------------------------------------------
+    # 5. INDICADORES
+    # --------------------------------------------------
 
-    aba1, aba2, aba3, aba4 = st.tabs(["Quantos grupos?", "Dispersão", "Perfil dos grupos", "Composição"])
+    m = st.columns(4)
+
+    with m[0]:
+
+        kpi(
+            "Instituições agrupadas",
+            str(len(base))
+        )
+
+    with m[1]:
+
+        kpi(
+            "Silhueta média",
+            fmt(sil, 2),
+            "Próximo de 1 = maior separação"
+        )
+
+    with m[2]:
+
+        maior = base["GRUPO"].value_counts()
+
+        kpi(
+            "Maior grupo",
+            str(maior.iloc[0]),
+            maior.index[0]
+        )
+
+    with m[3]:
+
+        if metodo == "K-Means":
+
+            kpi(
+                "Correlação cofenética",
+                "N/A",
+                "Não se aplica ao K-Means"
+            )
+
+        else:
+
+            kpi(
+                "Correlação cofenética",
+                fmt(coph, 3),
+                "Fidelidade da estrutura hierárquica"
+            )
+
+    # --------------------------------------------------
+    # 6. ABAS
+    # --------------------------------------------------
+
+    aba1, aba2, aba3, aba4, aba5, aba6 = st.tabs([
+        "Quantos grupos?",
+        "Dispersão",
+        "Perfil dos grupos",
+        "Composição",
+        "Dendrograma",
+        "Heatmap"
+    ])
+
+    # ==================================================
+    # ABA 1 - DIAGNÓSTICO
+    # ==================================================
 
     with aba1:
-        diag = diagnostico_k(base[feats], padronizar)
+
+        diag = diagnostico_k(
+            base[feats],
+            padronizar
+        )
+
         e, d_ = st.columns(2)
+
         with e:
-            fig = px.line(diag, x="k", y="Inércia", markers=True, title="Cotovelo (inércia)")
-            fig.update_traces(line_color=PALETA[0])
-            mostrar(estilizar(fig, 360), "ag_cotovelo")
+
+            diag_km = diag[
+                diag["Método"] == "K-Means"
+            ]
+
+            fig = px.line(
+                diag_km,
+                x="k",
+                y="Inércia",
+                markers=True,
+                title="Cotovelo — K-Means"
+            )
+
+            fig.update_traces(
+                line_color=PALETA[0]
+            )
+
+            mostrar(
+                estilizar(fig, 360),
+                "ag_cotovelo"
+            )
+
         with d_:
-            fig = px.line(diag, x="k", y="Silhueta", markers=True, title="Silhueta média")
-            fig.update_traces(line_color=PALETA[1])
-            mostrar(estilizar(fig, 360), "ag_silhueta")
-        st.caption("Procure o k em que a inércia deixa de cair rápido e a silhueta é alta. O diagnóstico usa K-Means.")
+
+            fig = px.line(
+                diag,
+                x="k",
+                y="Silhueta",
+                color="Método",
+                markers=True,
+                title="Silhueta por método"
+            )
+
+            mostrar(
+                estilizar(fig, 360),
+                "ag_silhueta"
+            )
+
+        st.caption(
+            "A inércia é exclusiva do K-Means. A silhueta permite comparar os cinco métodos."
+        )
+
+        tabela_diag = diag.pivot(
+            index="k",
+            columns="Método",
+            values="Silhueta"
+        ).round(4)
+
+        st.dataframe(
+            tabela_diag,
+            width="stretch"
+        )
+
+    # ==================================================
+    # ABA 2 - DISPERSÃO
+    # ==================================================
 
     with aba2:
+
         a, b = st.columns(2)
-        x = a.selectbox("Eixo X", feats, index=0)
-        y = b.selectbox("Eixo Y", feats, index=1)
-        fig = px.scatter(base, x=x, y=y, color="GRUPO", color_discrete_map=cores,
-                         category_orders=orden, hover_name="NOME_IES",
-                         hover_data={"UF": True, "CATEGORIA": True, "GRUPO": False}, opacity=0.8)
-        cent = base.groupby("GRUPO")[[x, y]].mean().reset_index()
-        fig.add_trace(go.Scatter(
-            x=cent[x], y=cent[y], mode="markers+text", text=cent["GRUPO"], textposition="top center",
-            marker=dict(symbol="diamond", size=14, color="#1B2A41", line=dict(color="white", width=1.5)),
-            showlegend=False, hoverinfo="skip",
-        ))
-        fig.add_hline(y=0, line_dash="dot", line_color="#CBD5E1")
-        fig.add_vline(x=0, line_dash="dot", line_color="#CBD5E1")
-        mostrar(estilizar(fig, 560), "ag_scatter")
+
+        x = a.selectbox(
+            "Eixo X",
+            feats,
+            index=0
+        )
+
+        y = b.selectbox(
+            "Eixo Y",
+            feats,
+            index=1
+        )
+
+        fig = px.scatter(
+            base,
+            x=x,
+            y=y,
+            color="GRUPO",
+            color_discrete_map=cores,
+            category_orders=orden,
+            hover_name="NOME_IES",
+            hover_data={
+                "UF": True,
+                "CATEGORIA": True,
+                "GRUPO": False
+            },
+            opacity=0.8,
+            title=f"Dispersão — {x} × {y}"
+        )
+
+        cent = (
+            base.groupby("GRUPO")[[x, y]]
+            .mean()
+            .reindex(grupos)
+            .reset_index()
+        )
+
+        fig.add_trace(
+            go.Scatter(
+                x=cent[x],
+                y=cent[y],
+                mode="markers+text",
+                text=cent["GRUPO"],
+                textposition="top center",
+                marker=dict(
+                    symbol="diamond",
+                    size=14,
+                    color="#1B2A41",
+                    line=dict(
+                        color="white",
+                        width=1.5
+                    )
+                ),
+                showlegend=False,
+                hoverinfo="skip"
+            )
+        )
+
+        if fonte == "Componentes principais":
+
+            fig.add_hline(
+                y=0,
+                line_dash="dot",
+                line_color="#CBD5E1"
+            )
+
+            fig.add_vline(
+                x=0,
+                line_dash="dot",
+                line_color="#CBD5E1"
+            )
+
+        mostrar(
+            estilizar(fig, 560),
+            "ag_scatter"
+        )
+
+    # ==================================================
+    # ABA 3 - PERFIL DOS GRUPOS
+    # ==================================================
 
     with aba3:
+
         e, d_ = st.columns([1, 1.2], gap="large")
+
         with e:
-            st.caption("Valor médio de cada variável por grupo")
-            perfil = base.groupby("GRUPO")[feats].mean().loc[grupos]
-            lim = float(np.abs(perfil.values).max()) or 1
-            fig = px.imshow(perfil, color_continuous_scale=ESCALA, zmin=-lim, zmax=lim,
-                            text_auto=".2f", aspect="auto")
-            fig.update_layout(xaxis_title=None, yaxis_title=None)
-            mostrar(estilizar(fig, 400), "ag_perfil")
+
+            st.caption(
+                "Valor médio de cada variável por grupo"
+            )
+
+            perfil = (
+                base.groupby("GRUPO")[feats]
+                .mean()
+                .reindex(grupos)
+            )
+
+            if fonte == "Componentes principais":
+
+                lim = float(
+                    np.abs(perfil.values).max()
+                ) or 1
+
+                fig = px.imshow(
+                    perfil,
+                    color_continuous_scale=ESCALA,
+                    zmin=-lim,
+                    zmax=lim,
+                    text_auto=".2f",
+                    aspect="auto"
+                )
+
+            else:
+
+                fig = px.imshow(
+                    perfil,
+                    color_continuous_scale=ESCALA,
+                    text_auto=".2f",
+                    aspect="auto"
+                )
+
+            fig.update_layout(
+                xaxis_title=None,
+                yaxis_title=None,
+                title="Médias por grupo"
+            )
+
+            mostrar(
+                estilizar(fig, 400),
+                "ag_perfil"
+            )
+
         with d_:
-            var = st.selectbox("Boxplot da variável", feats,
-                               index=feats.index(ctx.comp) if ctx.comp in feats else 0)
-            fig = px.box(base, x="GRUPO", y=var, color="GRUPO", color_discrete_map=cores,
-                         category_orders=orden, points="outliers", hover_name="NOME_IES")
-            fig.update_layout(showlegend=False, xaxis_title=None)
-            mostrar(estilizar(fig, 360), "ag_box")
+
+            var = st.selectbox(
+                "Boxplot da variável",
+                feats,
+                index=feats.index(ctx.comp)
+                if ctx.comp in feats else 0
+            )
+
+            fig = px.box(
+                base,
+                x="GRUPO",
+                y=var,
+                color="GRUPO",
+                color_discrete_map=cores,
+                category_orders=orden,
+                points="outliers",
+                hover_name="NOME_IES",
+                title=f"Distribuição de {var} por grupo"
+            )
+
+            fig.update_layout(
+                showlegend=False,
+                xaxis_title=None
+            )
+
+            mostrar(
+                estilizar(fig, 360),
+                "ag_box"
+            )
+
+    # ==================================================
+    # ABA 4 - COMPOSIÇÃO
+    # ==================================================
 
     with aba4:
+
         e, d_ = st.columns(2, gap="large")
+
         with e:
-            st.caption("Participação de cada grupo em cada estado (%)")
-            ct = pd.crosstab(base["UF"], base["GRUPO"], normalize="index")[grupos] * 100
-            fig = px.imshow(ct, color_continuous_scale="Teal", aspect="auto", text_auto=".0f")
-            fig.update_layout(xaxis_title=None, yaxis_title=None, coloraxis_showscale=False)
-            mostrar(estilizar(fig, 700), "ag_uf")
+
+            st.caption(
+                "Participação de cada grupo em cada estado (%)"
+            )
+
+            ct = (
+                pd.crosstab(
+                    base["UF"],
+                    base["GRUPO"],
+                    normalize="index"
+                )[grupos] * 100
+            )
+
+            fig = px.imshow(
+                ct,
+                color_continuous_scale="Teal",
+                aspect="auto",
+                text_auto=".0f"
+            )
+
+            fig.update_layout(
+                xaxis_title=None,
+                yaxis_title=None,
+                coloraxis_showscale=False
+            )
+
+            mostrar(
+                estilizar(fig, 700),
+                "ag_uf"
+            )
+
         with d_:
-            st.caption("Grupos por categoria administrativa")
-            ct = base.groupby(["CATEGORIA", "GRUPO"]).size().reset_index(name="IES")
-            fig = px.bar(ct, y="CATEGORIA", x="IES", color="GRUPO", orientation="h",
-                         color_discrete_map=cores, category_orders=orden, barmode="stack")
-            fig.update_layout(yaxis_title=None)
-            mostrar(estilizar(fig, 340), "ag_cat")
-        saida = base[["NOME_IES", "UF", "CATEGORIA", *pcs, "GRUPO"]]
-        st.download_button("Baixar instituições com grupo (CSV)",
-                           saida.to_csv(index=False).encode("utf-8-sig"),
-                           "ies_agrupamentos.csv", "text/csv")
+
+            st.caption(
+                "Grupos por categoria administrativa"
+            )
+
+            ct = (
+                base.groupby(
+                    ["CATEGORIA", "GRUPO"]
+                )
+                .size()
+                .reset_index(name="IES")
+            )
+
+            fig = px.bar(
+                ct,
+                y="CATEGORIA",
+                x="IES",
+                color="GRUPO",
+                orientation="h",
+                color_discrete_map=cores,
+                category_orders=orden,
+                barmode="stack"
+            )
+
+            fig.update_layout(
+                yaxis_title=None
+            )
+
+            mostrar(
+                estilizar(fig, 340),
+                "ag_cat"
+            )
+
+        # Exportação
+        saida = base[
+            [
+                "NOME_IES",
+                "UF",
+                "CATEGORIA",
+                *feats,
+                "GRUPO"
+            ]
+        ]
+
+        st.download_button(
+            "Baixar instituições com grupo (CSV)",
+            saida.to_csv(
+                index=False
+            ).encode("utf-8-sig"),
+            "ies_agrupamentos.csv",
+            "text/csv"
+        )
+
+    # ==================================================
+    # ABA 5 - DENDROGRAMA
+    # ==================================================
+
+    with aba5:
+
+        if metodo == "K-Means":
+
+            st.info(
+                "O K-Means não produz dendrograma nem possui correlação cofenética."
+            )
+
+        else:
+
+            e, d_ = st.columns(2)
+
+            with e:
+
+                kpi(
+                    "Correlação cofenética",
+                    fmt(coph, 4)
+                )
+
+            with d_:
+
+                kpi(
+                    "Método hierárquico",
+                    metodo
+                )
+
+            st.caption(
+                "A correlação cofenética compara as distâncias originais com as distâncias representadas pela árvore hierárquica."
+            )
+
+            fig = plotar_dendrograma(
+                arvore,
+                metodo
+            )
+
+            st.pyplot(
+                fig,
+                width="stretch"
+            )
+
+            plt.close(fig)
+
+    # ==================================================
+    # ABA 6 - HEATMAP
+    # ==================================================
+
+    with aba6:
+
+        tipo_heatmap = st.radio(
+        "Tipo de valores:",
+        ["Padronizado", "Valores originais"],
+        horizontal=True,
+        key="tipo_heatmap"
+        )
+
+        st.caption(
+            "Cada linha representa uma instituição e cada coluna representa uma variável. As instituições estão organizadas por grupo."
+        )
+
+        fig = plotar_heatmap(base, feats, tipo_heatmap)
+
+        mostrar(
+            estilizar(fig, fig.layout.height),
+            "ag_heatmap"
+        )
+
+        st.caption(
+            "Os valores foram padronizados exclusivamente para visualização. Vermelho representa valores relativamente maiores e azul valores relativamente menores."
+        )
+
 
 
 def pagina_dados(df: pd.DataFrame, ctx: Contexto) -> None:
